@@ -23,8 +23,10 @@ class MageExporter:
     Stage 3.0: Visualization and Narrative Handoff.
     Generates interactive HTML chromatograms and SCRIBE JSON payloads.
     """
-    def __init__(self, output_dir=os.environ.get("COCHEM_ARTIFACT_DIR", "D:\\__CoChem\\.agent_artifacts\\cochem-audit\\")) -> None:
-        self.output_dir = output_dir
+    def __init__(self, output_dir=None) -> None:
+        if output_dir is None:
+            output_dir = os.environ.get("COCHEM_ARTIFACT_DIR", "D:\\__CoChem\\.agent_artifacts\\cochem-audit\\")
+        self.output_dir = str(output_dir)
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _generate_gaussian_peak(self, rt, intensity, width=0.05, resolution=500) -> Any:
@@ -55,18 +57,24 @@ class MageExporter:
         for job in valid_jobs:
             if job.get("status") not in ["COMPUTED", "CACHED"]:
                 continue
-                
-            # Read predicted_tr calculated by Stage 3.0 (MAGE-08)
+
+            # Strictly require a computed or verified retention time (never fabricate RT from logP/MW)
             rt = job.get("predicted_tr")
             if rt is None:
                 rt = job.get("estimated_rt")
-            if rt is None or not isinstance(rt, (int, float)):
-                rt = max(1.5, min(15.0, _safe_float(job.get("logp"), 2.0) * 1.5 + (_safe_float(job.get("mw"), 100.0) / 50.0)))
-            
-            job["estimated_rt"] = round(rt, 2)
-            intensity = _safe_float(job.get("peak_intensity"), 1.0e6 * (1.0 + (_safe_float(job.get("tpsa"), 0.0) / 100.0)))
-            
-            x_peak, y_peak = self._generate_gaussian_peak(rt, intensity, resolution=500)
+            if rt is None or isinstance(rt, bool) or not isinstance(rt, (int, float)) or not np.isfinite(rt):
+                logger.warning("Skipping chromatogram trace for %s: missing finite retention time.", job.get("smiles"))
+                continue
+
+            job["estimated_rt"] = round(float(rt), 2)
+            raw_intensity = job.get("peak_intensity")
+            if raw_intensity is None:
+                raw_intensity = job.get("abundance", 1.0)
+            intensity = _safe_float(raw_intensity, 1.0)
+            if not np.isfinite(intensity) or intensity < 0.0:
+                intensity = 1.0
+
+            x_peak, y_peak = self._generate_gaussian_peak(float(rt), intensity, resolution=500)
             
             # Add individual traces for hover intelligence
             fig.add_trace(go.Scatter(
@@ -87,7 +95,7 @@ class MageExporter:
         fig.update_layout(
             title="CoChem-MAGE: Theoretical GC-IMS-MS Chromatogram",
             xaxis_title="Retention Time (Minutes)",
-            yaxis_title="Simulated Abundance",
+            yaxis_title="Relative Abundance",
             template="plotly_white",
             hovermode="closest",
             showlegend=True

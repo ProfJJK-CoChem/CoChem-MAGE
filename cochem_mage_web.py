@@ -20,9 +20,13 @@ class ExecutionConfig(BaseModel):
 
 def kill_zombie_processes() -> None:
     target_procs = ['orca', 'xtb', 'mpi', 'crest']
-    for proc in psutil.process_iter(['name']):
+    try:
+        children = psutil.Process(os.getpid()).children(recursive=True)
+    except Exception:
+        return
+    for proc in children:
         try:
-            name = proc.info['name'].lower()
+            name = (proc.name() or "").lower()
             if any(target in name for target in target_procs):
                 proc.terminate()
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):

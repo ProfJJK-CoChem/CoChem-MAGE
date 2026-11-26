@@ -303,7 +303,7 @@ class MageChromatographySim:
             
         return active_matrix
 
-    def build_chromatogram(self, active_matrix, t_max=40.0, resolution=10000) -> Any:
+    def build_chromatogram(self, active_matrix, t_max=40.0, resolution=10000, station_phase_params=None) -> Any:
         """
         Constructs the macroscopic chromatogram intensity array.
         Normalizes peak areas individually prior to summing TIC array (MAGE-07).
@@ -313,7 +313,8 @@ class MageChromatographySim:
         chromatogram = np.zeros_like(time_axis)
         
         col_length_mm = self.column_config.get("length_m", 30.0) * 1000.0
-        hetp_mm, u_cm_s, tag = self.compute_van_deemter_hetp()
+        phase_params = station_phase_params if station_phase_params is not None else self.column_config.get("station_phase_params")
+        hetp_mm, u_cm_s, tag = self.compute_van_deemter_hetp(station_phase_params=phase_params)
         self.plate_height_mm = hetp_mm
         theoretical_plates = col_length_mm / hetp_mm
         
