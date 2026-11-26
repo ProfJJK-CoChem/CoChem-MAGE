@@ -404,4 +404,67 @@ def test_fragmenter_invalid_smiles_and_none_graph() -> None:
     assert spec_invalid == {0.0: 0.0}
 
 
+def test_abraham_missing_descriptors_fail_closed_for_dbwax(tmp_path) -> None:
+    """Missing Abraham E/S/A/B/V descriptors must raise ValueError instead of zero-defaulting."""
+    import h5py
+
+    h5_file = tmp_path / "incomplete_landscape.h5"
+    with h5py.File(h5_file, "w") as f:
+        grp = f.require_group("c1cc(O)ccc1")
+        grp.attrs["V"] = 0.7751
+        grp.attrs["abraham_source"] = "UNAVAILABLE_REQUIRES_COSMO_RS_OR_EXPERIMENTAL_DB"
+
+    sim_wax = MageChromatographySim({"length_m": 30.0, "stationary_phase": "DB-Wax"})
+    polar_job = {"id": "phenol", "smiles": "c1cc(O)ccc1", "mw": 94.11, "logp": 1.46, "tpsa": 20.2, "status": "COMPUTED"}
+
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = str(h5_file)
+    try:
+        with pytest.raises(ValueError, match=r"E, S, A, B"):
+            sim_wax.simulate_retention([polar_job.copy()])
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
+
+
+def test_isotope_generator_includes_o_s_si_distributions() -> None:
+    """Verify O, S, and Si IUPAC isotope distributions are wired into HalogenIsotopeGenerator."""
+    iso_gen = HalogenIsotopeGenerator()
+
+    # H2SO4: 34S at +1.99580 Da (~4.52% relative to M0) and 18O at +2.00425 Da (~0.82% relative to M0)
+    h2so4 = iso_gen.get_full_isotope_cluster({"H": 2, "S": 1, "O": 4})
+    assert h2so4[0.0] == 100.0
+    assert 1.9958 in h2so4
+    assert 4.0 <= h2so4[1.9958] <= 4.7
+    assert 2.00425 in h2so4
+    assert 0.7 <= h2so4[2.00425] <= 1.0
+
+    # CH3SH: 34S M+2 peak ~4.5% relative to M0 (~4.29% natural abundance)
+    ch3sh = iso_gen.get_full_isotope_cluster({"C": 1, "H": 4, "S": 1})
+    assert 1.9958 in ch3sh
+    assert 4.0 <= ch3sh[1.9958] <= 4.7
+
+    # SiO2: 29Si (+0.99957 Da, ~5.07% rel) and 30Si (+1.99684 Da, ~3.35% rel)
+    sio2 = iso_gen.get_full_isotope_cluster({"Si": 1, "O": 2})
+    assert sio2[0.0] == 100.0
+    assert 0.99957 in sio2 and 4.5 <= sio2[0.99957] <= 5.5
+    assert 1.99684 in sio2 and 3.0 <= sio2[1.99684] <= 3.7
+
+
+def test_data_helper_no_dask_and_lttb_csv(tmp_path) -> None:
+    """Verify cochem_data_helper processes spectra via pandas/numpy without dask."""
+    import cochem_data_helper as helper
+
+    assert not hasattr(helper, "dd")
+    csv_file = tmp_path / "spectra.csv"
+    lines = ["Wavenumber,Intensity\n"] + [f"{400 + i},{np.sin(i / 20.0) + 1.0:.6f}\n" for i in range(1500)]
+    csv_file.write_text("".join(lines), encoding="utf-8")
+
+    sampled = helper.process_massive_spectra(csv_file)
+    assert sampled.shape == (1000, 2)
+
+
+
 

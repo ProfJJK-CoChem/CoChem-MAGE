@@ -5,6 +5,7 @@ import hashlib  # SHA-256 artifact provenance tracking
 # %%
 import os
 import json
+from pathlib import Path
 import numpy as np
 import plotly.graph_objects as go
 from datetime import datetime
@@ -25,7 +26,15 @@ class MageExporter:
     """
     def __init__(self, output_dir=None) -> None:
         if output_dir is None:
-            output_dir = os.environ.get("COCHEM_ARTIFACT_DIR", "D:\\__CoChem\\.agent_artifacts\\cochem-audit\\")
+            artifact_dir = os.environ.get("COCHEM_ARTIFACT_DIR")
+            if artifact_dir:
+                output_dir = artifact_dir
+            else:
+                workspace_root = os.environ.get("COCHEM_WORKSPACE_ROOT")
+                if workspace_root:
+                    output_dir = str(Path(workspace_root) / ".agent_artifacts" / "cochem-audit")
+                else:
+                    output_dir = str(Path.home() / ".cochem" / "artifacts" / "mage")
         self.output_dir = str(output_dir)
         os.makedirs(self.output_dir, exist_ok=True)
 

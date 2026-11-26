@@ -113,10 +113,13 @@ def parse_orca_properties(out_file: Path) -> Dict[str, float]:
 def _validate_abraham_reference(abraham_reference: Dict[str, float]) -> Dict[str, float]:
     """Validate an externally verified (COSMO-RS / experimental) Abraham parameter set."""
     required = ("E", "S", "A", "B", "V")
+    missing = [key for key in required if key not in abraham_reference]
+    if missing:
+        raise ValueError(
+            f"[MISSING DATA] Abraham reference missing required descriptors: {', '.join(missing)}."
+        )
     validated: Dict[str, float] = {}
     for key in required:
-        if key not in abraham_reference:
-            raise ValueError(f"[MISSING DATA] Abraham reference missing required descriptor '{key}'.")
         val = float(abraham_reference[key])
         if not math.isfinite(val):
             raise ValueError(f"[PHYSICS WALL] Non-finite Abraham descriptor '{key}': {val}")

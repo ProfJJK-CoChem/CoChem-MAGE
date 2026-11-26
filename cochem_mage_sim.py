@@ -85,35 +85,69 @@ class MageChromatographySim:
     def _ingest_abraham_from_h5(self, descriptors: Dict[str, Any]) -> Dict[str, float]:
         """
         Ingests solute Abraham solvation parameters (E, S, A, B, V) from upstream HDF5 tier (landscape.h5).
-        Strictly enforces HDF5 physics state reading.
+        Strictly enforces HDF5 physics state reading and fails closed with ValueError when any
+        required Abraham descriptor is missing or non-finite (zero silent 0.0 defaulting).
         """
+        import math
         import os
-        import h5py
         from pathlib import Path
+
+        import h5py
+
         smiles = descriptors.get("smiles", "")
         if not smiles:
             raise ValueError("[MISSING DATA] SMILES string not provided in descriptors.")
-            
-        h5_path = os.environ.get("COCHEM_TARGET_H5", str(Path(os.environ.get("COCHEM_ARTIFACT_DIR", "D:\\__CoChem\\.agent_artifacts\\cochem-audit\\")) / "landscape.h5"))
+
+        h5_path = os.environ.get("COCHEM_TARGET_H5")
+        if not h5_path:
+            artifact_dir = os.environ.get("COCHEM_ARTIFACT_DIR")
+            if artifact_dir:
+                base_dir = Path(artifact_dir)
+            else:
+                workspace_root = os.environ.get("COCHEM_WORKSPACE_ROOT")
+                if workspace_root:
+                    base_dir = Path(workspace_root) / ".agent_artifacts" / "cochem-audit"
+                else:
+                    base_dir = Path.home() / ".cochem" / "artifacts" / "mage"
+            h5_path = str(base_dir / "landscape.h5")
+
         if not os.path.exists(h5_path):
             raise FileNotFoundError(f"[MISSING DATA] HDF5 state missing at {h5_path}")
-            
+
+        required_descriptors = ("E", "S", "A", "B", "V")
         try:
-            with h5py.File(h5_path, 'r', swmr=True) as f:
-                if smiles in f:
-                    grp = f[smiles]
-                    return {
-                        "E": float(grp.attrs.get("E", 0.0)),
-                        "S": float(grp.attrs.get("S", 0.0)),
-                        "A": float(grp.attrs.get("A", 0.0)),
-                        "B": float(grp.attrs.get("B", 0.0)),
-                        "V": float(grp.attrs.get("V", 0.0))
-                    }
-                else:
+            with h5py.File(h5_path, "r", swmr=True) as f:
+                if smiles not in f:
                     raise KeyError(f"[MISSING DATA] SMILES '{smiles}' not found in HDF5 state.")
+                grp = f[smiles]
+                missing = [key for key in required_descriptors if key not in grp.attrs]
+                if missing:
+                    raise ValueError(
+                        f"[MISSING DATA] HDF5 group for SMILES '{smiles}' is missing required "
+                        f"Abraham solvation descriptors: {', '.join(missing)}"
+                    )
+                abraham: Dict[str, float] = {}
+                for key in required_descriptors:
+                    raw_val = grp.attrs[key]
+                    try:
+                        val = float(raw_val)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(
+                            f"[MISSING DATA] Invalid non-numeric Abraham descriptor '{key}' "
+                            f"for SMILES '{smiles}': {raw_val!r}"
+                        ) from exc
+                    if not math.isfinite(val):
+                        raise ValueError(
+                            f"[PHYSICS WALL] Non-finite Abraham descriptor '{key}' "
+                            f"for SMILES '{smiles}': {val}"
+                        )
+                    abraham[key] = val
+                return abraham
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"Failed to read HDF5 state: {e}")
-            raise RuntimeError(f"[MISSING DATA] Failed to read HDF5 state: {e}")
+            raise RuntimeError(f"[MISSING DATA] Failed to read HDF5 state: {e}") from e
 
     def _apply_stationary_phase_partitioning(self, base_ri, descriptors) -> Any:
         """
