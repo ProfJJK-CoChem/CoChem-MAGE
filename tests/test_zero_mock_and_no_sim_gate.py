@@ -1,4 +1,4 @@
-"""Hard CI AST, regex, and artifact firewall gate enforcing zero mocks, zero sims, empty amnesty, and zero mockup leaks."""
+"""Hard CI AST, regex, notebook, and artifact firewall gate enforcing zero mocks, zero fakes/dummies/sims, empty amnesty, and zero mockup leaks."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ EXCLUDED_DIRS = frozenset(
 EXCLUDED_REL_PATHS = frozenset(
     {
         "ci_tools/anti_spoof_linter.py",
+        "src/cochem_base/core_engine/anti_spoof_linter.py",
         "tests/test_zero_mock_and_no_sim_gate.py",
     }
 )
@@ -73,6 +74,8 @@ PROHIBITED_PREFIXES = (
     "DUMMY_",
     "simulated_",
     "SIMULATED_",
+    "mock_",
+    "MOCK_",
 )
 
 PROHIBITED_EXACT_NAMES = frozenset(
@@ -82,10 +85,39 @@ PROHIBITED_EXACT_NAMES = frozenset(
         "COLAB_WORKER_FAKE_GPU_NAME",
         "simulated_temp",
         "dummy_force",
+        "true_heavy_computation",
     }
 )
 
 SIMULATION_MODE_PATTERN = re.compile(r"""\bmode\s*=\s*(['"])simulation\1""")
+
+FAKE_SCF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "fake-SCF Final System Energy Metric print idiom",
+        re.compile(
+            r"SCF\s+Optimization\s+Complete\.\s*Final\s+System\s+Energy\s+Metric",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "fake-SCF Final System Energy Metric label",
+        re.compile(r"Final\s+System\s+Energy\s+Metric\s*:", re.IGNORECASE),
+    ),
+    (
+        "fake-SCF mathematical engine dispatch idiom",
+        re.compile(
+            r"Dispatching\s+true\s+backend\s+workload\s+to\s+mathematical\s+engine",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "fake-SCF matrix diagonalization stub comment",
+        re.compile(
+            r"Simulating\s+a\s+heavy\s+structural\s+matrix\s+diagonalization",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MOCKUP_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -149,8 +181,54 @@ def _iter_repo_python_files(repo_root: Path) -> list[Path]:
     return discovered
 
 
+def _iter_notebook_files(repo_root: Path, tracked_only: bool = True) -> list[Path]:
+    """List .ipynb files under repo_root (strictly git-tracked when tracked_only=True)."""
+    if tracked_only and (repo_root / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        )
+        results: list[Path] = []
+        for entry in proc.stdout.split(b"\x00"):
+            if not entry:
+                continue
+            rel_str = entry.decode("utf-8", errors="surrogateescape")
+            if not rel_str.lower().endswith(".ipynb"):
+                continue
+            candidate = repo_root / rel_str
+            if candidate.is_file():
+                results.append(candidate)
+        return sorted(results)
+
+    discovered: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in EXCLUDED_DIRS and not d.endswith(".egg-info")
+        )
+        root_path = Path(dirpath)
+        for filename in sorted(filenames):
+            if filename.lower().endswith(".ipynb"):
+                discovered.append(root_path / filename)
+    return discovered
+
+
+def _prepare_notebook_cell_python(source: str) -> str:
+    """Strip IPython line/shell magic lines while preserving line numbers for ast.parse."""
+    cleaned_lines: list[str] = []
+    for line in source.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("%", "!")):
+            cleaned_lines.append("")
+        else:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
 def scan_python_source(source: str, filename: str = "<memory>") -> list[str]:
-    """Scan Python source with AST and regex rules for prohibited mock/fake/sim constructs."""
+    """Scan Python source with AST and regex rules for prohibited constructs."""
     tree = ast.parse(source, filename=filename)
     findings: list[str] = []
 
@@ -290,7 +368,10 @@ def scan_python_source(source: str, filename: str = "<memory>") -> list[str]:
                     findings.append(
                         f"{filename}:{node.lineno}: prohibited dynamic import '{target_arg.value}'"
                     )
-            if any(callee == f"{sa}.modules.get" for sa in sys_aliases) and node.args:
+            if any(
+                callee in (f"{sa}.modules.get", f"{sa}.modules.setdefault")
+                for sa in sys_aliases
+            ) and node.args:
                 arg0 = node.args[0]
                 if (
                     isinstance(arg0, ast.Constant)
@@ -298,8 +379,20 @@ def scan_python_source(source: str, filename: str = "<memory>") -> list[str]:
                     and _is_prohibited_module(arg0.value)
                 ):
                     findings.append(
-                        f"{filename}:{node.lineno}: prohibited sys.modules.get('{arg0.value}')"
+                        f"{filename}:{node.lineno}: prohibited {callee}('{arg0.value}')"
                     )
+            if any(callee == f"{sa}.modules.update" for sa in sys_aliases) and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Dict):
+                    for key in arg0.keys:
+                        if (
+                            isinstance(key, ast.Constant)
+                            and isinstance(key.value, str)
+                            and _is_prohibited_module(key.value)
+                        ):
+                            findings.append(
+                                f"{filename}:{node.lineno}: prohibited {callee} key '{key.value}'"
+                            )
 
     for match in SIMULATION_MODE_PATTERN.finditer(source):
         lineno = source.count("\n", 0, match.start()) + 1
@@ -307,6 +400,74 @@ def scan_python_source(source: str, filename: str = "<memory>") -> list[str]:
             f"{filename}:{lineno}: prohibited simulation mode literal '{match.group(0)}'"
         )
 
+    for label, pattern in FAKE_SCF_PATTERNS:
+        for match in pattern.finditer(source):
+            lineno = source.count("\n", 0, match.start()) + 1
+            findings.append(
+                f"{filename}:{lineno}: prohibited {label} ('{match.group(0)}')"
+            )
+
+    return findings
+
+
+def scan_notebook_source(raw_text: str, filename: str = "<memory>.ipynb") -> list[str]:
+    """Parse a Jupyter notebook JSON payload and AST-scan every code cell."""
+    try:
+        notebook = json.loads(raw_text)
+    except Exception as exc:
+        return [f"{filename}: invalid notebook JSON ({exc})"]
+
+    if not isinstance(notebook, dict) or not isinstance(notebook.get("cells"), list):
+        return [f"{filename}: malformed notebook structure (missing 'cells' list)"]
+
+    findings: list[str] = []
+    for idx, cell in enumerate(notebook["cells"]):
+        if not isinstance(cell, dict):
+            continue
+        if cell.get("cell_type") != "code":
+            continue
+
+        raw_src = cell.get("source", [])
+        if isinstance(raw_src, list):
+            cell_source = "".join(str(part) for part in raw_src)
+        else:
+            cell_source = str(raw_src)
+
+        cell_ref = f"{filename}#cell[{idx}]"
+        if cell_source.strip():
+            cleaned = _prepare_notebook_cell_python(cell_source)
+            try:
+                findings.extend(scan_python_source(cleaned, filename=cell_ref))
+            except SyntaxError as exc:
+                findings.append(f"{cell_ref}: syntax error while parsing code cell ({exc})")
+
+        outputs = cell.get("outputs", [])
+        if isinstance(outputs, list):
+            for out_idx, out_obj in enumerate(outputs):
+                if not isinstance(out_obj, dict):
+                    continue
+                out_text_raw = out_obj.get("text", [])
+                out_text = (
+                    "".join(str(part) for part in out_text_raw)
+                    if isinstance(out_text_raw, list)
+                    else str(out_text_raw)
+                )
+                for label, pattern in FAKE_SCF_PATTERNS:
+                    if pattern.search(out_text):
+                        findings.append(
+                            f"{cell_ref}:output[{out_idx}]: prohibited {label}"
+                        )
+
+    return findings
+
+
+def scan_notebook_artifacts(repo_root: Path, tracked_only: bool = True) -> list[str]:
+    """Scan Jupyter notebooks under repo_root with structural JSON + AST inspection."""
+    findings: list[str] = []
+    for nb_path in _iter_notebook_files(repo_root, tracked_only=tracked_only):
+        rel = nb_path.relative_to(repo_root).as_posix()
+        raw_text = nb_path.read_text(encoding="utf-8-sig")
+        findings.extend(scan_notebook_source(raw_text, filename=rel))
     return findings
 
 
@@ -483,8 +644,29 @@ def _build_minimal_png(extra_chunks: list[tuple[bytes, bytes]]) -> bytes:
     return b"".join(parts)
 
 
+def _build_minimal_notebook(code_cells: list[str], outputs: list[str] | None = None) -> str:
+    """Build a minimal valid Jupyter nbformat 4.4 JSON document for canary testing."""
+    cells = []
+    for idx, src in enumerate(code_cells):
+        cell_outputs = []
+        if outputs and idx < len(outputs) and outputs[idx]:
+            cell_outputs.append(
+                {"name": "stdout", "output_type": "stream", "text": [outputs[idx]]}
+            )
+        cells.append(
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": cell_outputs,
+                "source": src.splitlines(keepends=True),
+            }
+        )
+    return json.dumps({"cells": cells, "metadata": {}, "nbformat": 4, "nbformat_minor": 4})
+
+
 def test_repository_zero_test_doubles_and_no_simulation_gate() -> None:
-    """Hard CI gate: fail on any prohibited mock, fake/dummy/simulated shortcut, simulation mode, or non-empty amnesty."""
+    """Hard CI gate: fail on any prohibited test-double, simulation mode, fake SCF, or non-empty amnesty."""
     py_files = _iter_repo_python_files(REPO_ROOT)
     assert len(py_files) > 0, f"No Python files discovered under {REPO_ROOT}"
 
@@ -496,12 +678,20 @@ def test_repository_zero_test_doubles_and_no_simulation_gate() -> None:
 
     all_findings.extend(validate_amnesty_files(REPO_ROOT))
     assert not all_findings, (
-        "Zero-mock / zero-simulation CI gate failed:\n" + "\n".join(all_findings)
+        "Zero-double / zero-simulation CI gate failed:\n" + "\n".join(all_findings)
+    )
+
+
+def test_repository_notebooks_zero_mock_and_no_fake_scf_gate() -> None:
+    """Hard CI notebook gate: structurally AST-scan all tracked .ipynb code cells."""
+    findings = scan_notebook_artifacts(REPO_ROOT, tracked_only=True)
+    assert not findings, (
+        "Zero-mock / zero-fake-SCF notebook AST gate failed:\n" + "\n".join(findings)
     )
 
 
 def test_amnesty_file_is_empty_if_present(tmp_path: Path) -> None:
-    """Verify repository amnesty is empty if present and non-empty amnesty files are rejected."""
+    """Verify repository amnesty is empty and non-empty amnesty files are rejected."""
     assert validate_amnesty_files(REPO_ROOT) == []
 
     bad_amnesty = tmp_path / ".anti_spoof_amnesty.json"
@@ -513,7 +703,7 @@ def test_amnesty_file_is_empty_if_present(tmp_path: Path) -> None:
 
 
 def test_gate_scanner_detects_prohibited_constructs() -> None:
-    """Self-verify that every banned import, symbol, prefix, identifier, and simulation mode is caught."""
+    """Self-verify that every banned import, symbol, prefix, identifier, fake-SCF idiom, and simulation mode is caught."""
     snippets = [
         "import unittest.mock\n",
         "from unittest import mock\n",
@@ -527,6 +717,10 @@ def test_gate_scanner_detects_prohibited_constructs() -> None:
         "import importlib\nmod = importlib.import_module('mock')\n",
         "import importlib\nmod = importlib.import_module('pytest_mock')\n",
         "import sys\nm = sys.modules['unittest.mock']\n",
+        "import sys\nsys.modules['unittest.mock'] = object()\n",
+        "import sys\nm = sys.modules.get('unittest.mock')\n",
+        "import sys\nsys.modules.setdefault('mock', object())\n",
+        "import sys\nsys.modules.update({'pytest_mock': object()})\n",
         "obj = MagicMock()\n",
         "obj = Mock()\n",
         "obj = AsyncMock()\n",
@@ -535,19 +729,25 @@ def test_gate_scanner_detects_prohibited_constructs() -> None:
         "obj = NonCallableMock()\n",
         "h = mock_open()\n",
         "def f(monkeypatch):\n    return monkeypatch\n",
+        "from pytest import MonkeyPatch\n",
         "def f(mocker):\n    return mocker\n",
         "def f(requests_mock):\n    return requests_mock\n",
         "def fake_solver():\n    return 0\n",
         "FAKE_ENERGY = -76.0\n",
-        "def dummy_prediction():\n    return 0.0\n",
+        "dummy_output = 1.0\n",
         "DUMMY_FORCE = 1.0\n",
-        "def simulated_energy():\n    return -1.0\n",
+        "simulated_features = ['a']\n",
         "SIMULATED_RI = 500.0\n",
+        "def mock_energy(x):\n    return x\n",
+        "MOCK_RESULT = 1\n",
         "def generate_deterministic_solver_output():\n    return ''\n",
         "def poll_or_simulate_execution():\n    return None\n",
         "COLAB_WORKER_FAKE_GPU_NAME = 'A100'\n",
         "simulated_temp = 298.15\n",
         "dummy_force = 0.0\n",
+        "def true_heavy_computation():\n    return 0.0\n",
+        'print("SCF Optimization Complete. Final System Energy Metric: -0.054944 a.u.")\n',
+        'print("Dispatching true backend workload to mathematical engine...")\n',
         'run_calc(mode="simulation")\n',
         "run_calc(mode='simulation')\n",
     ]
@@ -589,13 +789,20 @@ def test_seeded_canary_mock_aliases_fail_scanner(tmp_path: Path) -> None:
             "from importlib import import_module as load_mod\n"
             "m = load_mod(name='pytest_mock')\n"
         ),
-        "canary_sys_modules_alias.py": (
-            "import sys as s\n"
-            "m = s.modules.get('unittest.mock')\n"
+        "canary_import_mock_dynamic.py": (
+            "import importlib\n"
+            "m = importlib.import_module('mock')\n"
+        ),
+        "canary_sys_modules_inject.py": (
+            "import sys as _s\n"
+            "_s.modules['unittest.mock'] = object()\n"
         ),
         "canary_mocker_fixture.py": (
             "def test_stub(mocker):\n"
             "    mocker.patch('os.getcwd')\n"
+        ),
+        "canary_monkeypatch_cls.py": (
+            "from _pytest.monkeypatch import MonkeyPatch as MP\n"
         ),
         "canary_http_mock_libs.py": (
             "import responses as resp_stub\n"
@@ -611,6 +818,72 @@ def test_seeded_canary_mock_aliases_fail_scanner(tmp_path: Path) -> None:
             filename=name,
         )
         assert findings, f"Seeded canary '{name}' evaded zero-mock scanner"
+
+
+def test_seeded_ipynb_canary_catches_fake_scf_and_mock_cells(tmp_path: Path) -> None:
+    """Seeded .ipynb canary self-test proving fake-SCF and mock notebook cells are caught."""
+    clean_nb = tmp_path / "clean_research.ipynb"
+    clean_nb.write_text(
+        _build_minimal_notebook(
+            [
+                "import numpy as np\nvals = np.linspace(0.0, 1.0, 5)\nprint(float(vals.mean()))\n"
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert scan_notebook_artifacts(tmp_path, tracked_only=False) == []
+
+    fake_scf_cell = (
+        "import math\n"
+        "def true_heavy_computation():\n"
+        "    matrix = [[math.sin(i * j) for j in range(50)] for i in range(50)]\n"
+        "    return sum(matrix[i][i] for i in range(50))\n"
+        "energy = true_heavy_computation()\n"
+        "print(f'SCF Optimization Complete. Final System Energy Metric: {energy:.6f} a.u.')\n"
+    )
+    fake_scf_nb = tmp_path / "canary_fake_scf.ipynb"
+    fake_scf_nb.write_text(_build_minimal_notebook([fake_scf_cell]), encoding="utf-8")
+    fake_scf_findings = scan_notebook_source(
+        fake_scf_nb.read_text(encoding="utf-8"), filename=fake_scf_nb.name
+    )
+    assert any("true_heavy_computation" in f for f in fake_scf_findings), (
+        f"Expected true_heavy_computation finding, got: {fake_scf_findings}"
+    )
+    assert any("fake-SCF" in f for f in fake_scf_findings), (
+        f"Expected fake-SCF print finding, got: {fake_scf_findings}"
+    )
+
+    print_only_nb = tmp_path / "canary_fake_scf_print_only.ipynb"
+    print_only_nb.write_text(
+        _build_minimal_notebook(
+            [
+                "print('Dispatching true backend workload to mathematical engine...')\n"
+                "print('SCF Optimization Complete. Final System Energy Metric: -0.054944 a.u.')\n"
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert scan_notebook_source(
+        print_only_nb.read_text(encoding="utf-8"), filename=print_only_nb.name
+    ), "Seeded fake-SCF print-only notebook evaded scanner"
+
+    mock_cell_nb = tmp_path / "canary_mock_cell.ipynb"
+    mock_cell_nb.write_text(
+        _build_minimal_notebook(["from unittest.mock import MagicMock\nx = MagicMock()\n"]),
+        encoding="utf-8",
+    )
+    assert scan_notebook_source(
+        mock_cell_nb.read_text(encoding="utf-8"), filename=mock_cell_nb.name
+    ), "Seeded unittest.mock notebook cell evaded scanner"
+
+    sim_cell_nb = tmp_path / "canary_sim_mode.ipynb"
+    sim_cell_nb.write_text(
+        _build_minimal_notebook(['run_engine(mode="simulation")\n']),
+        encoding="utf-8",
+    )
+    assert scan_notebook_source(
+        sim_cell_nb.read_text(encoding="utf-8"), filename=sim_cell_nb.name
+    ), "Seeded simulation-mode notebook cell evaded scanner"
 
 
 def test_repository_no_mockup_png_or_pdf_leaks() -> None:
@@ -643,8 +916,12 @@ def test_mockup_leak_firewall_rejects_seeded_png_and_pdf(tmp_path: Path) -> None
         "leak_xmp.pdf": (
             b"%PDF-1.4\n<x:xmpmeta><rdf:Description cochem:mockup=\"true\"/></x:xmpmeta>\n%%EOF\n"
         ),
-        "leak_raw_tag.pdf": b"%PDF-1.4\n% cochem:mockup=true\n%%EOF\n",
-        "leak_not_sci.pdf": b"%PDF-1.4\n1 0 obj<< /Subject (NOT SCIENTIFIC DATA) >>endobj\n%%EOF\n",
+        "leak_raw_tag.pdf": (
+            b"%PDF-1.4\n% cochem:mockup=true\n%%EOF\n"
+        ),
+        "leak_not_sci.pdf": (
+            b"%PDF-1.4\n1 0 obj<< /Subject (NOT SCIENTIFIC DATA) >>endobj\n%%EOF\n"
+        ),
         "leak_banner.pdf": (
             "%PDF-1.4\n1 0 obj<< /Title (MOCKUP \u2014 VISUAL LAYOUT ONLY) >>endobj\n%%EOF\n".encode("utf-8")
         ),
