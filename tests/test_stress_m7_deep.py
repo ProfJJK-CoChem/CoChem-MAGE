@@ -167,18 +167,25 @@ def test_van_deemter_hetp_singular_retention_factor() -> None:
     assert hetp_mm > 0.0
 
 
-@pytest.mark.skip
 def test_van_deemter_hetp_negative_and_extreme_velocities() -> None:
     """Verifies negative carrier velocity u < 0 is clamped and does not yield negative HETP."""
     sim = MageChromatographySim({"length_m": 30.0})
-    
-    hetp_neg, u_neg, tag = sim.compute_van_deemter_hetp(u_cm_s=-50.0)
+    phase = {
+        "film_thickness_um": 0.25,
+        "inner_diameter_mm": 0.25,
+        "retention_factor_k": 5.0,
+        "binary_diffusion_m2_s": 1e-5,
+        "stationary_diffusion_m2_s": 1e-9,
+    }
+    hetp_neg, u_neg, tag = sim.compute_van_deemter_hetp(u_cm_s=-50.0, station_phase_params=phase)
     assert u_neg == 1e-3
     assert hetp_neg > 0.0
-    
-    hetp_zero, u_zero, tag = sim.compute_van_deemter_hetp(u_cm_s=0.0)
+    assert tag == "[D]"
+
+    hetp_zero, u_zero, tag = sim.compute_van_deemter_hetp(u_cm_s=0.0, station_phase_params=phase)
     assert u_zero == 1e-3
     assert hetp_zero > 0.0
+    assert tag == "[D]"
 
 
 def test_randic_connectivity_invalid_smiles() -> None:
@@ -190,22 +197,33 @@ def test_randic_connectivity_invalid_smiles() -> None:
         assert c1 == 0.0
 
 
-@pytest.mark.skip
-def test_abraham_solvation_extreme_descriptors() -> None:
-    """Verifies Abraham solvation parameters for extreme/unphysical descriptors."""
+def test_abraham_solvation_fails_closed_without_h5(tmp_path) -> None:
+    """Verifies empirical Abraham fallback is absent and missing HDF5 fails closed."""
     sim = MageChromatographySim({"length_m": 30.0})
-    extreme = {"smiles": "c1ccccc1", "mw": 100000.0, "logp": -100.0, "tpsa": 5000.0}
-    ab = sim._abraham_solvation_parameters(extreme)
-    for k, v in ab.items():
-        assert not math.isnan(v)
-        assert not math.isinf(v)
+    assert not hasattr(sim, "_abraham_solvation_parameters")
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = str(tmp_path / "missing_landscape.h5")
+    try:
+        with pytest.raises(FileNotFoundError, match="MISSING DATA"):
+            sim._ingest_abraham_from_h5({"smiles": "c1ccccc1"})
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
 
 
-@pytest.mark.skip
 def test_build_chromatogram_empty_and_null_jobs() -> None:
-    """Verifies build_chromatogram with empty jobs or jobs missing retention time."""
-    sim = MageChromatographySim({"length_m": 30.0})
-    
+    """Verifies build_chromatogram with explicit phase params handles empty jobs cleanly."""
+    phase = {
+        "film_thickness_um": 0.25,
+        "inner_diameter_mm": 0.25,
+        "retention_factor_k": 5.0,
+        "binary_diffusion_m2_s": 1e-5,
+        "stationary_diffusion_m2_s": 1e-9,
+    }
+    sim = MageChromatographySim({"length_m": 30.0, "station_phase_params": phase})
+
     t_axis, trace = sim.build_chromatogram([])
     assert len(t_axis) == 10000
     assert np.all(trace == 0.0)
@@ -457,22 +475,56 @@ def test_orchestrator_concurrent_hdf5_writes(tmp_path) -> None:
     assert os.path.exists(h5_file)
 
 
-@pytest.mark.skip
 def test_orchestrator_full_simulation_flow(tmp_path) -> None:
-    """Verifies end-to-end simulation flow in MAGEOrchestrator."""
+    """Verifies end-to-end authentic simulation flow in MAGEOrchestrator."""
+    import h5py
+
     orch = MAGEOrchestrator()
     orch.initialize()
-    
-    res_rrkm = orch.run_simulation("rrkm", {"smiles": "benzene"})
+
+    res_rrkm = orch.run_simulation("rrkm", {"smiles": "c1ccccc1"})
     assert res_rrkm["status"] == "COMPLETED"
     assert "spectrum" in res_rrkm
 
-    res_chrom = orch.run_simulation("chromatography", {})
-    assert res_chrom["status"] == "COMPLETED"
-    assert len(res_chrom["jobs"]) > 0
+    h5_file = tmp_path / "landscape.h5"
+    with h5py.File(h5_file, "w") as f:
+        grp = f.require_group("c1ccccc1")
+        for k, v in {"E": 0.610, "S": 0.520, "A": 0.0, "B": 0.140, "V": 0.7164}.items():
+            grp.attrs[k] = v
 
-    report_html = orch.generate_report(output_dir=str(tmp_path / "reports"))
-    assert os.path.exists(report_html)
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = str(h5_file)
+    try:
+        res_chrom = orch.run_simulation(
+            "chromatography",
+            {
+                "column_config": {
+                    "length_m": 30.0,
+                    "stationary_phase": "5% phenyl",
+                    "station_phase_params": {
+                        "film_thickness_um": 0.25,
+                        "inner_diameter_mm": 0.25,
+                        "retention_factor_k": 5.0,
+                        "binary_diffusion_m2_s": 1e-5,
+                        "stationary_diffusion_m2_s": 1e-9,
+                    },
+                },
+                "jobs": [
+                    {"id": "benz", "smiles": "c1ccccc1", "mw": 78.11, "logp": 2.13, "tpsa": 0.0, "status": "COMPUTED"}
+                ],
+                "ramp_rate": 10.0,
+            },
+        )
+        assert res_chrom["status"] == "COMPLETED"
+        assert len(res_chrom["jobs"]) == 1
+
+        report_html = orch.generate_report(output_dir=str(tmp_path / "reports"), job_queue=res_chrom["jobs"])
+        assert os.path.exists(report_html)
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
 
 
 # ==============================================================================
@@ -513,9 +565,9 @@ def test_descriptor_cache_sqlite(tmp_path) -> None:
 # CATEGORY 10: CONTAINER / TYPE GUARD REGRESSION TESTS
 # ==============================================================================
 
-def test_parquet_export_type_and_element_guards() -> None:
+def test_parquet_export_type_and_element_guards(tmp_path) -> None:
     """Verifies export_to_parquet handles non-sequence inputs and non-dict elements."""
-    exporter = MageExporter()
+    exporter = MageExporter(output_dir=str(tmp_path))
     assert exporter.export_to_parquet("not_a_list").empty
     assert exporter.export_to_parquet(None).empty
     res = exporter.export_to_parquet([None, "invalid", {"id": "j1", "predicted_ri": 900.0, "status": "COMPUTED"}])
@@ -536,13 +588,12 @@ def test_optimization_active_matrix_none_element_guard() -> None:
     assert matrix[0]["optimal_ramp_rate"] > 0
 
 
-@pytest.mark.skip
 def test_run_simulation_none_input_data_guard() -> None:
-    """Verifies run_simulation handles non-dict / None input_data safely."""
+    """Verifies run_simulation fails closed with ERR_MISSING_DATA on None input_data."""
     m = MAGEOrchestrator()
     m.initialize()
     res = m.run_simulation("rrkm", None)
-    assert res.get("status") == "COMPLETED"
+    assert res.get("status") == "ERR_MISSING_DATA"
 
 
 def test_get_full_isotope_cluster_none_formula_dict_guard() -> None:

@@ -8,23 +8,33 @@ version = "0.1.0"
 description = "CoChem-MAGE: Mass and Gas-chromatography Emulator"
 authors = [{ name = "CoChem Team" }]
 dependencies = [
-    "jax",
-    "jaxlib",
-    "parsl",
+    "torch",
     "networkx",
     "numpy",
     "scipy",
+    "pandas",
+    "pyarrow",
     "rdkit",
     "plotly",
     "xgboost",
     "h5py",
     "pyyaml",
-    "requests"
+    "requests",
 ]
 
 [project.optional-dependencies]
+hpc = [
+    "parsl",
+]
+web = [
+    "fastapi",
+    "uvicorn",
+    "streamlit",
+    "pydantic",
+    "psutil",
+]
 test = [
-    "pytest"
+    "pytest",
 ]
 
 [tool.ruff]

@@ -20,27 +20,93 @@ def test_orchestrator_init() -> None:
     orchestrator.initialize()
     assert orchestrator.is_initialized is True
 
-@pytest.mark.skip
-def test_orchestrator_sim() -> None:
+def _write_abraham_h5(h5_path, records: dict) -> str:
+    import h5py
+
+    with h5py.File(h5_path, "w") as f:
+        for smi, attrs in records.items():
+            grp = f.require_group(smi)
+            for k, v in attrs.items():
+                grp.attrs[k] = float(v)
+    return str(h5_path)
+
+
+def test_orchestrator_sim(tmp_path) -> None:
     orchestrator = MAGEOrchestrator()
     orchestrator.initialize()
-    res = orchestrator.run_simulation("chrom", {})
-    assert res["status"] == "COMPLETED"
-    assert "jobs" in res
+    # Missing required inputs must fail closed with ERR_MISSING_DATA
+    res_missing = orchestrator.run_simulation("chrom", {})
+    assert res_missing["status"] == "ERR_MISSING_DATA"
 
-@pytest.mark.skip
-def test_chromatography_sim() -> None:
-    col_config = {"length_m": 30.0, "stationary_phase": "5% phenyl"}
+    # Authentic chromatography run with verified Abraham HDF5 and Golay phase parameters
+    h5_path = _write_abraham_h5(
+        tmp_path / "landscape.h5",
+        {"c1ccccc1": {"E": 0.610, "S": 0.520, "A": 0.0, "B": 0.140, "V": 0.7164}},
+    )
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = h5_path
+    try:
+        res = orchestrator.run_simulation(
+            "chrom",
+            {
+                "column_config": {
+                    "length_m": 30.0,
+                    "stationary_phase": "5% phenyl",
+                    "station_phase_params": {
+                        "film_thickness_um": 0.25,
+                        "inner_diameter_mm": 0.25,
+                        "retention_factor_k": 5.0,
+                        "binary_diffusion_m2_s": 1e-5,
+                        "stationary_diffusion_m2_s": 1e-9,
+                    },
+                },
+                "jobs": [
+                    {"id": "mol_0", "smiles": "c1ccccc1", "mw": 78.11, "logp": 2.13, "tpsa": 0.0, "status": "COMPUTED"}
+                ],
+                "ramp_rate": 10.0,
+            },
+        )
+        assert res["status"] == "COMPLETED"
+        assert "jobs" in res
+        assert len(res["jobs"]) == 1
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
+
+
+def test_chromatography_sim(tmp_path) -> None:
+    phase = {
+        "film_thickness_um": 0.25,
+        "inner_diameter_mm": 0.25,
+        "retention_factor_k": 5.0,
+        "binary_diffusion_m2_s": 1e-5,
+        "stationary_diffusion_m2_s": 1e-9,
+    }
+    col_config = {"length_m": 30.0, "stationary_phase": "5% phenyl", "station_phase_params": phase}
     sim = MageChromatographySim(col_config)
     jobs = [
         {"id": "mol_0", "smiles": "c1ccccc1", "mw": 78.11, "logp": 2.13, "tpsa": 0.0, "status": "COMPUTED"}
     ]
-    sim_jobs = sim.simulate_retention(jobs, temperature_ramp_rate=10.0)
-    assert sim_jobs[0]["predicted_ri"] > 0
-    assert sim_jobs[0]["predicted_tr"] > 0
+    h5_path = _write_abraham_h5(
+        tmp_path / "landscape.h5",
+        {"c1ccccc1": {"E": 0.610, "S": 0.520, "A": 0.0, "B": 0.140, "V": 0.7164}},
+    )
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = h5_path
+    try:
+        sim_jobs = sim.simulate_retention(jobs, temperature_ramp_rate=10.0)
+        assert sim_jobs[0]["predicted_ri"] > 0
+        assert sim_jobs[0]["predicted_tr"] > 0
 
-    t_axis, trace = sim.build_chromatogram(sim_jobs)
-    assert len(trace) == 10000
+        t_axis, trace = sim.build_chromatogram(sim_jobs)
+        assert len(trace) == 10000
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
 
 def test_optimization_engine() -> None:
     optimizer = MageOptimizationEngine(target_resolution=1.5)
@@ -70,27 +136,45 @@ def test_fragmenter() -> None:
     spectrum = fragmenter.simulate_spectrum(graph, num_trajectories=10)
     assert len(spectrum) > 0
 
-@pytest.mark.skip
-def test_abraham_stationary_phase_partitioning() -> None:
+def test_abraham_stationary_phase_partitioning(tmp_path) -> None:
     sim_db5 = MageChromatographySim({"length_m": 30.0, "stationary_phase": "5% phenyl"})
     sim_wax = MageChromatographySim({"length_m": 30.0, "stationary_phase": "DB-Wax"})
     
     polar_job = {"id": "phenol", "smiles": "c1cc(O)ccc1", "mw": 94.11, "logp": 1.46, "tpsa": 20.2, "status": "COMPUTED"}
-    
-    res_db5 = sim_db5.simulate_retention([polar_job.copy()])
-    res_wax = sim_wax.simulate_retention([polar_job.copy()])
-    
-    # Polar compound must have higher retention index on polar DB-Wax phase than non-polar DB-5 phase
-    assert res_wax[0]["predicted_ri"] > res_db5[0]["predicted_ri"]
+    # Literature experimental Abraham parameters for phenol (Abraham 1993)
+    h5_path = _write_abraham_h5(
+        tmp_path / "landscape.h5",
+        {"c1cc(O)ccc1": {"E": 0.805, "S": 0.890, "A": 0.600, "B": 0.300, "V": 0.7751}},
+    )
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = h5_path
+    try:
+        res_db5 = sim_db5.simulate_retention([polar_job.copy()])
+        res_wax = sim_wax.simulate_retention([polar_job.copy()])
+        
+        # Polar compound must have higher retention index on polar DB-Wax phase than non-polar DB-5 phase
+        assert res_wax[0]["predicted_ri"] > res_db5[0]["predicted_ri"]
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
 
-@pytest.mark.skip
+
 def test_van_deemter_and_kovats_ri() -> None:
     from cochem_mage_sim import calculate_kovats_ri_isothermal, calculate_kovats_ri_tp
     sim = MageChromatographySim({"length_m": 30.0, "stationary_phase": "DB-5"})
-    hetp, u, tag = sim.compute_van_deemter_hetp(u_cm_s=25.0)
+    phase = {
+        "film_thickness_um": 0.25,
+        "inner_diameter_mm": 0.25,
+        "retention_factor_k": 5.0,
+        "binary_diffusion_m2_s": 1e-5,
+        "stationary_diffusion_m2_s": 1e-9,
+    }
+    hetp, u, tag = sim.compute_van_deemter_hetp(u_cm_s=25.0, station_phase_params=phase)
     assert hetp > 0.0
     assert u == 25.0
-    assert tag == '[E]'
+    assert tag == '[D]'
 
     ri_iso = calculate_kovats_ri_isothermal(t_rx=8.5, t_rn=6.0, t_rN=10.0, n=8, N=9, t_m=1.5)
     ri_tp = calculate_kovats_ri_tp(t_rx=8.5, t_rn=6.0, t_rN=10.0, n=8, N=9)
@@ -158,13 +242,11 @@ def test_spend_priority_dag_compiler() -> None:
     assert nodes[9]["step_id"] == "binding_energy_d0"
     assert len(dag["dependency_edges"]) == 9
 
-@pytest.mark.skip
 def test_phase_grounded_golay_hetp() -> None:
     sim = MageChromatographySim({"length_m": 30.0, "stationary_phase": "DB-5"})
-    # Empirical fallback
-    hetp_emp, u, tag_emp = sim.compute_van_deemter_hetp()
-    assert tag_emp == "[E]"
-    assert hetp_emp > 0.0
+    # Omitting phase params must fail closed (no empirical fallback)
+    with pytest.raises(ValueError, match="MISSING DATA"):
+        sim.compute_van_deemter_hetp()
 
     # Phase grounded Golay HETP
     phase_params = {
@@ -246,7 +328,6 @@ def test_determine_product_class_robustness_and_precedence() -> None:
     assert res_diff_parent["product_class"] == "PRODUCT_C"
     assert res_diff_parent["recommended_tier"] == "T1-1h"
 
-@pytest.mark.skip
 def test_van_deemter_hetp_boundary_guards() -> None:
     from cochem_mage_sim import MageChromatographySim
     sim = MageChromatographySim({"length_m": 30.0, "stationary_phase": "DB-5"})
@@ -268,8 +349,8 @@ def test_van_deemter_hetp_boundary_guards() -> None:
     hetp_k, u_k, _ = sim.compute_van_deemter_hetp(station_phase_params=params_k_neg1)
     assert hetp_k > 0.0
     
-    # Negative u
-    hetp_u_neg, u_clamped, _ = sim.compute_van_deemter_hetp(u_cm_s=-50.0)
+    # Negative u with valid station_phase_params
+    hetp_u_neg, u_clamped, _ = sim.compute_van_deemter_hetp(u_cm_s=-50.0, station_phase_params=params_none)
     assert hetp_u_neg > 0.0
     assert u_clamped > 0.0
 
@@ -294,9 +375,9 @@ def test_tpgc_peak_width_boundary_guards() -> None:
     assert not np.isnan(w_zero_dt)
     assert w_zero_dt > 0.0
 
-def test_parquet_and_dag_compiler_input_guards() -> None:
+def test_parquet_and_dag_compiler_input_guards(tmp_path) -> None:
     from cochem_mage_export import MageExporter
-    exporter = MageExporter()
+    exporter = MageExporter(output_dir=str(tmp_path))
     df_empty = exporter.export_to_parquet(None)
     assert hasattr(df_empty, "empty")
     
@@ -321,6 +402,69 @@ def test_fragmenter_invalid_smiles_and_none_graph() -> None:
     # Invalid SMILES passed to simulate_spectrum returns empty spectrum dict
     spec_invalid = frag.simulate_spectrum("INVALID_SMILES_STRING")
     assert spec_invalid == {0.0: 0.0}
+
+
+def test_abraham_missing_descriptors_fail_closed_for_dbwax(tmp_path) -> None:
+    """Missing Abraham E/S/A/B/V descriptors must raise ValueError instead of zero-defaulting."""
+    import h5py
+
+    h5_file = tmp_path / "incomplete_landscape.h5"
+    with h5py.File(h5_file, "w") as f:
+        grp = f.require_group("c1cc(O)ccc1")
+        grp.attrs["V"] = 0.7751
+        grp.attrs["abraham_source"] = "UNAVAILABLE_REQUIRES_COSMO_RS_OR_EXPERIMENTAL_DB"
+
+    sim_wax = MageChromatographySim({"length_m": 30.0, "stationary_phase": "DB-Wax"})
+    polar_job = {"id": "phenol", "smiles": "c1cc(O)ccc1", "mw": 94.11, "logp": 1.46, "tpsa": 20.2, "status": "COMPUTED"}
+
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = str(h5_file)
+    try:
+        with pytest.raises(ValueError, match=r"E, S, A, B"):
+            sim_wax.simulate_retention([polar_job.copy()])
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
+
+
+def test_isotope_generator_includes_o_s_si_distributions() -> None:
+    """Verify O, S, and Si IUPAC isotope distributions are wired into HalogenIsotopeGenerator."""
+    iso_gen = HalogenIsotopeGenerator()
+
+    # H2SO4: 34S at +1.99580 Da (~4.52% relative to M0) and 18O at +2.00425 Da (~0.82% relative to M0)
+    h2so4 = iso_gen.get_full_isotope_cluster({"H": 2, "S": 1, "O": 4})
+    assert h2so4[0.0] == 100.0
+    assert 1.9958 in h2so4
+    assert 4.0 <= h2so4[1.9958] <= 4.7
+    assert 2.00425 in h2so4
+    assert 0.7 <= h2so4[2.00425] <= 1.0
+
+    # CH3SH: 34S M+2 peak ~4.5% relative to M0 (~4.29% natural abundance)
+    ch3sh = iso_gen.get_full_isotope_cluster({"C": 1, "H": 4, "S": 1})
+    assert 1.9958 in ch3sh
+    assert 4.0 <= ch3sh[1.9958] <= 4.7
+
+    # SiO2: 29Si (+0.99957 Da, ~5.07% rel) and 30Si (+1.99684 Da, ~3.35% rel)
+    sio2 = iso_gen.get_full_isotope_cluster({"Si": 1, "O": 2})
+    assert sio2[0.0] == 100.0
+    assert 0.99957 in sio2 and 4.5 <= sio2[0.99957] <= 5.5
+    assert 1.99684 in sio2 and 3.0 <= sio2[1.99684] <= 3.7
+
+
+def test_data_helper_no_dask_and_lttb_csv(tmp_path) -> None:
+    """Verify cochem_data_helper processes spectra via pandas/numpy without dask."""
+    import cochem_data_helper as helper
+
+    assert not hasattr(helper, "dd")
+    csv_file = tmp_path / "spectra.csv"
+    lines = ["Wavenumber,Intensity\n"] + [f"{400 + i},{np.sin(i / 20.0) + 1.0:.6f}\n" for i in range(1500)]
+    csv_file.write_text("".join(lines), encoding="utf-8")
+
+    sampled = helper.process_massive_spectra(csv_file)
+    assert sampled.shape == (1000, 2)
+
 
 
 

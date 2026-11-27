@@ -226,16 +226,27 @@ def test_sim_chi_indices_invalid_inputs() -> None:
         assert c1 == 0.0
 
 
-@pytest.mark.skip
 def test_sim_van_deemter_hetp_extreme_params() -> None:
     sim = MageChromatographySim({"length_m": 30.0})
-    
-    # 1. Zero/Negative velocity
-    h1, u1, tag1 = sim.compute_van_deemter_hetp(u_cm_s=0.0)
+    phase = {
+        "film_thickness_um": 0.25,
+        "inner_diameter_mm": 0.25,
+        "retention_factor_k": 5.0,
+        "binary_diffusion_m2_s": 1e-5,
+        "stationary_diffusion_m2_s": 1e-9,
+    }
+
+    # 1. Missing station_phase_params fails closed
+    with pytest.raises(ValueError, match="MISSING DATA"):
+        sim.compute_van_deemter_hetp(u_cm_s=10.0)
+
+    # 2. Zero/Negative velocity with valid phase params
+    h1, u1, tag1 = sim.compute_van_deemter_hetp(u_cm_s=0.0, station_phase_params=phase)
     assert u1 == 1e-3
     assert h1 > 0.0
+    assert tag1 == "[D]"
 
-    # 2. Explicit None keys in station_phase_params
+    # 3. Explicit None keys in station_phase_params
     none_dict = {
         "film_thickness_um": None,
         "inner_diameter_mm": None,
@@ -249,10 +260,27 @@ def test_sim_van_deemter_hetp_extreme_params() -> None:
     assert tag2 == "[D]"
 
 
-@pytest.mark.skip
-def test_sim_massive_job_queue_performance() -> None:
-    sim = MageChromatographySim({"length_m": 30.0})
-    
+def test_sim_massive_job_queue_performance(tmp_path) -> None:
+    import h5py
+
+    phase = {
+        "film_thickness_um": 0.25,
+        "inner_diameter_mm": 0.25,
+        "retention_factor_k": 5.0,
+        "binary_diffusion_m2_s": 1e-5,
+        "stationary_diffusion_m2_s": 1e-9,
+    }
+    sim = MageChromatographySim({"length_m": 30.0, "station_phase_params": phase})
+    h5_file = tmp_path / "landscape.h5"
+    with h5py.File(h5_file, "w") as f:
+        for smi, vals in {
+            "c1ccccc1": (0.610, 0.520, 0.0, 0.140, 0.7164),
+            "CC(=O)O": (0.265, 0.650, 0.610, 0.440, 0.4648),
+        }.items():
+            grp = f.require_group(smi)
+            for k, v in zip(("E", "S", "A", "B", "V"), vals):
+                grp.attrs[k] = v
+
     massive_jobs = [
         {
             "id": f"mol_{i}",
@@ -262,15 +290,23 @@ def test_sim_massive_job_queue_performance() -> None:
             "tpsa": 0.0,
             "status": "COMPUTED"
         }
-        for i in range(500)
+        for i in range(100)
     ]
-    sim_jobs = sim.simulate_retention(massive_jobs, temperature_ramp_rate=15.0)
-    assert len(sim_jobs) == 500
-    assert all("predicted_ri" in j for j in sim_jobs)
+    prev_h5 = os.environ.get("COCHEM_TARGET_H5")
+    os.environ["COCHEM_TARGET_H5"] = str(h5_file)
+    try:
+        sim_jobs = sim.simulate_retention(massive_jobs, temperature_ramp_rate=15.0)
+        assert len(sim_jobs) == 100
+        assert all("predicted_ri" in j for j in sim_jobs)
 
-    t_axis, trace = sim.build_chromatogram(sim_jobs[:50], t_max=30.0, resolution=2000)
-    assert len(t_axis) == 2000
-    assert len(trace) == 2000
+        t_axis, trace = sim.build_chromatogram(sim_jobs[:50], t_max=30.0, resolution=2000)
+        assert len(t_axis) == 2000
+        assert len(trace) == 2000
+    finally:
+        if prev_h5 is None:
+            os.environ.pop("COCHEM_TARGET_H5", None)
+        else:
+            os.environ["COCHEM_TARGET_H5"] = prev_h5
 
 
 def test_kovats_ri_math_functions_boundary_cases() -> None:

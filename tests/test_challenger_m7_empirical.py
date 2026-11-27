@@ -57,19 +57,26 @@ class TestFocalArea1ConfigAndDirs:
             data = json.loads(f.read())
         assert data.get("test_key") == "test_val"
 
-    def test_orchestrator_directory_creation(self, tmp_path, monkeypatch) -> None:
-        monkeypatch.setenv("COCHEM_ARTIFACT_DIR", str(tmp_path / "artifact_root"))
-        cfg_file = tmp_path / "orch_cfg.json"
-        
-        orch = MAGEOrchestrator(str(cfg_file))
-        orch.initialize()
+    def test_orchestrator_directory_creation(self, tmp_path) -> None:
+        prev_dir = os.environ.get("COCHEM_ARTIFACT_DIR")
+        os.environ["COCHEM_ARTIFACT_DIR"] = str(tmp_path / "artifact_root")
+        try:
+            cfg_file = tmp_path / "orch_cfg.json"
+            
+            orch = MAGEOrchestrator(str(cfg_file))
+            orch.initialize()
 
-        data_dir = tmp_path / "artifact_root" / "data"
-        assert data_dir.exists()
-        assert (data_dir / "rrkm").exists()
-        assert (data_dir / "chrom_opt").exists()
-        assert (data_dir / "output").exists()
-        assert orch.is_initialized is True
+            data_dir = tmp_path / "artifact_root" / "data"
+            assert data_dir.exists()
+            assert (data_dir / "rrkm").exists()
+            assert (data_dir / "chrom_opt").exists()
+            assert (data_dir / "output").exists()
+            assert orch.is_initialized is True
+        finally:
+            if prev_dir is None:
+                os.environ.pop("COCHEM_ARTIFACT_DIR", None)
+            else:
+                os.environ["COCHEM_ARTIFACT_DIR"] = prev_dir
 
 
 class TestFocalArea2ProductClassPrecedence:
@@ -130,26 +137,44 @@ class TestFocalArea3VanDeemterGuards:
     def sim(self) -> Any:
         return MageChromatographySim({"length_m": 30.0, "stationary_phase": "5% phenyl"})
 
-    @pytest.mark.skip
+    def test_missing_station_phase_params_fails_closed(self, sim) -> None:
+        with pytest.raises(ValueError, match="MISSING DATA"):
+            sim.compute_van_deemter_hetp(u_cm_s=20.0)
+
     def test_negative_and_zero_velocity(self, sim) -> None:
+        phase = {
+            "film_thickness_um": 0.25,
+            "inner_diameter_mm": 0.25,
+            "retention_factor_k": 5.0,
+            "binary_diffusion_m2_s": 1e-5,
+            "stationary_diffusion_m2_s": 1e-9,
+        }
         # Negative velocity should be clamped to 1e-3
-        H_neg, u_neg, tag_neg = sim.compute_van_deemter_hetp(u_cm_s=-25.0)
+        H_neg, u_neg, tag_neg = sim.compute_van_deemter_hetp(u_cm_s=-25.0, station_phase_params=phase)
         assert u_neg == 1e-3
         assert H_neg > 0
-        assert tag_neg == "[E]"
+        assert tag_neg == "[D]"
 
         # Zero velocity should also be clamped to 1e-3
-        H_zero, u_zero, tag_zero = sim.compute_van_deemter_hetp(u_cm_s=0.0)
+        H_zero, u_zero, tag_zero = sim.compute_van_deemter_hetp(u_cm_s=0.0, station_phase_params=phase)
         assert u_zero == 1e-3
         assert H_zero > 0
+        assert tag_zero == "[D]"
 
-    @pytest.mark.skip
     def test_extreme_high_velocity(self, sim) -> None:
-        H_high, u_high, tag = sim.compute_van_deemter_hetp(u_cm_s=1e6)
+        phase = {
+            "film_thickness_um": 0.25,
+            "inner_diameter_mm": 0.25,
+            "retention_factor_k": 5.0,
+            "binary_diffusion_m2_s": 1e-5,
+            "stationary_diffusion_m2_s": 1e-9,
+        }
+        H_high, u_high, tag = sim.compute_van_deemter_hetp(u_cm_s=1e6, station_phase_params=phase)
         assert u_high == 1e6
         assert not np.isnan(H_high)
         assert not np.isinf(H_high)
         assert H_high > 0
+        assert tag == "[D]"
 
     def test_none_keys_in_station_phase_params(self, sim) -> None:
         params_none = {

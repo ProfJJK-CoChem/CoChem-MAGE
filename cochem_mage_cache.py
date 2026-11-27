@@ -5,7 +5,7 @@ logger = logging.getLogger(__name__)
 import os
 import sqlite3
 from rdkit import Chem
-from rdkit.Chem import Descriptors, Crippen
+from rdkit.Chem import Crippen, Descriptors, rdMolDescriptors
 
 class MageDescriptorCache:
     """
@@ -54,10 +54,15 @@ class MageDescriptorCache:
 
     def _estimate_ccs(self, mol, mw) -> Any:
         """
-        Topological proxy for Collisional Cross Section (CCS) in Å^2.
-        Rough empirical scaling based on exact molecular weight and atomic topology.
+        Cauchy projection approximation Collisional Cross Section (CCS) in Å^2
+        computed from RDKit Labute Approximate Surface Area (Labute 2000, vdW radii):
+            Omega_PA = A_Labute / 4
         """
-        return round((mw * 0.8) + 40.0, 2)
+        if mol is None:
+            raise ValueError("[MISSING DATA] RDKit Mol is required to compute Cauchy projection CCS.")
+        mol_h = Chem.AddHs(mol)
+        labute_asa = float(rdMolDescriptors.CalcLabuteASA(mol_h))
+        return round(labute_asa / 4.0, 2)
 
     def _compute_physics(self, smiles, mol) -> Any:
         """Calculates internal and physical parameters for novel structures."""
@@ -94,7 +99,7 @@ class MageDescriptorCache:
             conn.commit()
         except Exception as e:
             logger.error(f"⚠️ Physics Generation Failed for {smiles}: {e}")
-            props = {"mw": 0.0, "logp": 0.0, "tpsa": 0.0, "ccs": 0.0, "chemical_class": "ERROR", "status": "FAILED_PHYSICS"}
+            props = {"mw": None, "logp": None, "tpsa": None, "ccs": None, "chemical_class": "ERROR", "status": "FAILED_PHYSICS"}
         finally:
             conn.close()
             
