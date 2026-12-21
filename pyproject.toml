@@ -37,6 +37,27 @@ test = [
     "pytest",
 ]
 
+[tool.setuptools]
+packages = []
+py-modules = [
+    "cochem_data_helper",
+    "cochem_mage_cache",
+    "cochem_mage_config",
+    "cochem_mage_executor",
+    "cochem_mage_export",
+    "cochem_mage_main",
+    "cochem_mage_opt",
+    "cochem_mage_sim",
+    "cochem_mage_telemetry",
+    "cochem_mage_web",
+    "cochem_node_bridge",
+    "cochem_unity_installer",
+    "mage_column_registry",
+    "mage_fragmenter",
+    "mage_graph_setup",
+    "mage_isotope",
+]
+
 [tool.ruff]
 line-length = 88
 target-version = "py310"
